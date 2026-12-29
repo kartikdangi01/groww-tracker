@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "groww-portfolio-monitor",
+  "main": "cloudflare.mjs",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["*/10 3-10 * * MON-FRI", "30 15 * * *"] },
+  "durable_objects": { "bindings": [{ "name": "MONITOR", "class_name": "Monitor" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Monitor"] }],
+  "observability": { "enabled": true },
+  "vars": {
+    "MOVE_PERCENT": "2.5",
+    "FOLLOW_UP_POINTS": "1",
+    "POSITION_REVIEW_PERCENT": "10",
+    "SMTP_HOST": "smtp.gmail.com",
+    "SMTP_PORT": "465",
+    "BSE_SCRIP_CODES": "{\"INE149K01016\":\"504918\"}",
+    "SYMBOL_OVERRIDES": "{}"
+  }
+}

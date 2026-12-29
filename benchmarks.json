@@ -1,0 +1,21 @@
+{
+  "market": {
+    "symbol": "NSE_NIFTY",
+    "label": "Nifty 50"
+  },
+  "sectors": {
+    "NSE_NIFTYMETAL": "Nifty Metal",
+    "NSE_BANKNIFTY": "Nifty Bank",
+    "NSE_FINNIFTY": "Nifty Financial Services",
+    "NSE_NIFTYAUTO": "Nifty Auto"
+  },
+  "byIsin": {
+    "INE149K01016": "NSE_NIFTYMETAL",
+    "INE531E01026": "NSE_NIFTYMETAL",
+    "INE008A01015": "NSE_BANKNIFTY",
+    "INE756I01012": "NSE_FINNIFTY",
+    "INE995S01015": "NSE_FINNIFTY",
+    "INE850M01023": "NSE_FINNIFTY",
+    "INE155A01022": "NSE_NIFTYAUTO"
+  }
+}
