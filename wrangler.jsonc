@@ -1,9 +1,10 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "groww-portfolio-monitor",
+  "name": "groww-tracker",
   "main": "cloudflare.mjs",
   "compatibility_date": "2026-12-29",
   "workers_dev": false,
+  "keep_vars": true,
   "preview_urls": false,
   "triggers": { "crons": ["*/10 3-10 * * MON-FRI", "30 15 * * *"] },
   "durable_objects": { "bindings": [{ "name": "MONITOR", "class_name": "Monitor" }] },

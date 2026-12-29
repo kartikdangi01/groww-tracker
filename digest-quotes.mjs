@@ -5,13 +5,34 @@ function numeric(value) {
     ? Number(value) : NaN;
 }
 
+function indiaDay(value) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}(?:$|[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$)/.test(value)) {
+    return value.slice(0, 10);
+  }
+  const epoch = numeric(value);
+  const milliseconds = Number.isFinite(epoch) ? (epoch < 100_000_000_000 ? epoch * 1_000 : epoch) : Date.parse(value);
+  const date = new Date(milliseconds + indiaOffset);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+}
+
+export function candleMove(candles, day) {
+  if (!Array.isArray(candles)) return null;
+  const closes = new Map();
+  for (const row of candles) {
+    if (!Array.isArray(row)) continue;
+    const date = indiaDay(row[0]);
+    const close = numeric(row[4]);
+    if (date && date <= day && Number.isFinite(close) && close > 0) closes.set(date, close);
+  }
+  const current = closes.get(day);
+  const priorDay = [...closes.keys()].filter(date => date < day).sort().at(-1);
+  return current && priorDay ? 100 * (current / closes.get(priorDay) - 1) : null;
+}
+
 export function sameDayMove(quote, day) {
-  const tradeTime = numeric(quote?.last_trade_time);
   const price = numeric(quote?.last_price);
   const percent = numeric(quote?.day_change_perc);
-  if (!Number.isFinite(tradeTime) || tradeTime <= 0 || !Number.isFinite(price) || price <= 0) return null;
-  const date = new Date(tradeTime + indiaOffset);
-  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) return null;
+  if (!Number.isFinite(price) || price <= 0 || indiaDay(quote?.last_trade_time) !== day) return null;
   if (Number.isFinite(percent)) return percent;
   const change = numeric(quote?.day_change);
   const previousClose = price - change;
@@ -41,21 +62,39 @@ function quoteOptions(keys, catalog) {
 export async function digestMoves(groww, keys, catalog, day) {
   const choices = [...quoteOptions(keys, catalog)].filter(([, listings]) => listings.length);
   const prices = new Map();
-  for (let index = 0; index < choices.length; index += 5) {
+  const fromDay = new Date(Date.parse(day) - 14 * 86_400_000).toISOString().slice(0, 10);
+  let requestBudget = 38;
+  async function priceFor(listing, historical) {
+    if (requestBudget <= 0) return null;
+    requestBudget--;
+    const { exchange, symbol } = listing;
+    try {
+      if (historical) {
+        const payload = await groww.get("/v1/historical/candles", {
+          exchange, segment: "CASH", groww_symbol: exchange + "-" + symbol,
+          start_time: fromDay + " 00:00:00", end_time: day + " 23:59:59", candle_interval: "1day"
+        });
+        return candleMove(payload.candles, day);
+      }
+      const quote = await groww.get("/v1/live-data/quote", {
+        exchange, segment: "CASH", trading_symbol: symbol
+      });
+      return sameDayMove(quote, day);
+    } catch {
+      return null;
+    }
+  }
+
+  for (let index = 0; index < choices.length; index += 4) {
     if (index) await new Promise(resolve => setTimeout(resolve, 1_050));
-    await Promise.all(choices.slice(index, index + 5).map(async ([key, listings]) => {
-      for (const { exchange, symbol } of listings) {
-        try {
-          const quote = await groww.get("/v1/live-data/quote", {
-            exchange, segment: "CASH", trading_symbol: symbol
-          });
-          const percent = sameDayMove(quote, day);
+    await Promise.all(choices.slice(index, index + 4).map(async ([key, listings]) => {
+      for (const historical of [true, false]) {
+        for (const listing of listings) {
+          const percent = await priceFor(listing, historical);
           if (percent !== null) {
-            prices.set(key, { exchange, symbol, percent });
+            prices.set(key, { ...listing, percent });
             return;
           }
-        } catch {
-          // A quote failure must not stop the email or prevent trying the other listing.
         }
       }
     }));

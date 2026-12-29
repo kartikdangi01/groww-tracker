@@ -15,25 +15,27 @@ function prepareMessage(env, pending) {
     throw new Error("Configure valid SMTP_USER and ALERT_TO email addresses");
   }
   const messageId = pending.id.replace(/[^a-z0-9._-]/gi, "-") + "@" + from.split("@")[1];
-  const body = base64(pending.text).match(/.{1,76}/g)?.join("\r\n") || "";
-  return {
-    from,
-    to,
-    data: [
-      "From: <" + from + ">",
-      "To: <" + to + ">",
-      "Subject: " + pending.subject.replace(/[\r\n]/g, " "),
-      "Date: " + new Date().toUTCString(),
-      "Message-ID: <" + messageId + ">",
-      "MIME-Version: 1.0",
-      "Content-Type: text/plain; charset=UTF-8",
-      "Content-Transfer-Encoding: base64",
-      "",
-      body,
-      ".",
-      ""
-    ].join("\r\n")
-  };
+  const encoded = value => base64(value).match(/.{1,76}/g)?.join("\r\n") || "";
+  const headers = [
+    "From: <" + from + ">",
+    "To: <" + to + ">",
+    "Subject: " + pending.subject.replace(/[\r\n]/g, " "),
+    "Date: " + new Date().toUTCString(),
+    "Message-ID: <" + messageId + ">",
+    "MIME-Version: 1.0"
+  ];
+  const body = ["Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "", encoded(pending.text)];
+  if (pending.attachment) {
+    const { name, contentType, text } = pending.attachment;
+    if (!/^[a-zA-Z0-9._-]+$/.test(name) || contentType !== "text/html") throw new Error("Invalid email attachment");
+    const boundary = "groww-" + crypto.randomUUID();
+    headers.push('Content-Type: multipart/mixed; boundary="' + boundary + '"', "");
+    body.unshift("--" + boundary);
+    body.push("--" + boundary, "Content-Type: text/html; charset=UTF-8",
+      'Content-Disposition: attachment; filename="' + name + '"',
+      "Content-Transfer-Encoding: base64", "", encoded(text), "--" + boundary + "--");
+  }
+  return { from, to, data: [...headers, ...body, ".", ""].join("\r\n") };
 }
 
 export async function sendSmtp(connect, env, pending) {

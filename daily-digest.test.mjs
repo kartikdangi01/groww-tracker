@@ -51,17 +51,18 @@ test("withholds outside items when a holding cannot be identified and skips empt
 
 test("both emails are attempted and retries skip the email already sent", async () => {
   const sent = [];
-  const state = { day, messages: [{ id: "holdings" }, { id: "outside" }], sent: [] };
+  const messages = [{ id: "holdings" }, { id: "outside" }];
+  const state = { day, sent: [] };
   const storage = { put: async () => {} };
   let fail = true;
   const send = async ({ id }) => {
     sent.push(id);
     if (fail && id === "holdings") throw new Error("SMTP error");
   };
-  await assert.rejects(deliverDigests(storage, send, state));
+  await assert.rejects(deliverDigests(storage, send, state, messages));
   assert.deepEqual(state.sent, ["outside"]);
   fail = false;
-  await deliverDigests(storage, send, state);
+  await deliverDigests(storage, send, state, messages);
   assert.deepEqual(sent, ["holdings", "outside", "holdings"]);
 });
 
@@ -76,12 +77,13 @@ test("the evening Cron Trigger sends two scoped email drafts through the private
     assert.equal(init.method, "GET");
     const address = new URL(url);
     if (address.hostname === "api.groww.in") {
-      if (address.pathname === "/v1/live-data/quote") {
-        const symbol = address.searchParams.get("trading_symbol");
-        return Response.json({ status: "SUCCESS", payload: {
-          last_trade_time: Date.parse(day + "T15:29:55+05:30"),
-          last_price: 100, day_change_perc: symbol === "SANDUMA" ? -2.1 : 1.5
-        } });
+      if (address.pathname === "/v1/historical/candles") {
+        const symbol = address.searchParams.get("groww_symbol");
+        assert.equal(address.searchParams.get("candle_interval"), "1day");
+        return Response.json({ status: "SUCCESS", payload: { candles: [
+          ["2026-12-28T00:00:00", 100, 100, 100, 100],
+          ["2026-12-29T00:00:00", 100, 102, 97, symbol === "NSE-SANDUMA" ? 97.9 : 101.5]
+        ] } });
       }
       assert.equal(address.pathname, "/v1/holdings/user");
       return Response.json({ status: "SUCCESS", payload: {
@@ -90,7 +92,7 @@ test("the evening Cron Trigger sends two scoped email drafts through the private
     }
     if (address.hostname === "nsearchives.nseindia.com") return new Response(null, { status: 503 });
     const xml = "<rss><channel>" + bseItem("504918", "Sandur Manganese", "Earnings conference call")
-      + bseItem("500325", "Reliance Industries", "Audited financial results") + "</channel></rss>";
+      + bseItem("500325", "Reliance Industries", "Audited financial results: net profit rises 12%") + "</channel></rss>";
     return new Response(xml);
   });
   const cache = new Map();
@@ -121,6 +123,9 @@ test("the evening Cron Trigger sends two scoped email drafts through the private
   assert.match(messages[1].text, /\+1\.50% NSE/);
   assert.match(messages[0].text, /versus the previous trading close/);
   assert.doesNotMatch(messages[1].text, /Sandur/);
+  assert.match(messages[1].attachment.text, /Reliance Industries/);
+  assert.match(messages[1].attachment.text, /500325\.pdf/);
+  assert.ok(!messages[0].attachment);
 });
 
 test("media alone can trigger a holdings email with a separate attribution section", () => {
@@ -156,4 +161,24 @@ test("limits each digest to six labeled items and prioritizes directional develo
   assert.equal((email.match(/^\[(Positive|Negative|Mixed|Neutral)\]/gm) || []).length, 6);
   assert.match(email, /\[Positive\].*Credit rating/);
   assert.match(email, /\[Negative\].*Credit rating/);
+});
+
+test("outside highlights omit boilerplate and the attachment still links every match", () => {
+  const result = buildDigests({ day, scheduledTime: when, catalog, holdings: [],
+    sourceResults: [{ exchange: "NSE", events: [
+      ...Array.from({ length: 7 }, (_, i) => ({
+        ...event("NSE", "OTHER", "Intimation of receipt of credit rating. Attached below the mail " + i),
+        link: "https://example.org/notice-" + i
+      })),
+      { ...event("NSE", "OTHER", "Intimation of receipt of a work order worth INR 170 crore"),
+        link: "https://example.org/material" }
+    ] }]
+  });
+  const [message] = result.messages;
+  assert.match(message.text, /Showing 1 of 8 matches/);
+  assert.match(message.text, /work order worth INR 170 crore/);
+  assert.doesNotMatch(message.text, /attached below the mail|notice-0/i);
+  assert.match(message.attachment.text, /notice-0/);
+  assert.match(message.attachment.text, /notice-6/);
+  assert.match(message.attachment.text, /original filing for details|Open the filing for details/);
 });

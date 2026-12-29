@@ -5,7 +5,8 @@ const reads = new Set([
   "/v1/holdings/user",
   "/v1/live-data/ltp",
   "/v1/live-data/ohlc",
-  "/v1/live-data/quote"
+  "/v1/live-data/quote",
+  "/v1/historical/candles"
 ]);
 
 export async function totp(secret, now = Date.now(), digits = 6) {

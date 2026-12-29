@@ -1,3 +1,4 @@
+import { digestAttachment, filingBrief } from "./digest-brief.mjs";
 import { digestMoveLabel, digestMoves } from "./digest-quotes.mjs";
 import { newsTone } from "./news-tone.mjs";
 import { fetchPublisherNews, mediaForDigests } from "./media-news.mjs";
@@ -56,27 +57,30 @@ function shortText(text) {
   return words.length > 16 ? words.slice(0, 16).join(" ") + "…" : text.trim();
 }
 
-function selectDigestItems(events, articles) {
+function rankDigestItems(events, articles) {
   return [
-    ...events.map(item => ({ ...item, tone: newsTone(item.description) })),
-    ...articles.map(item => ({ ...item, tone: newsTone(item.title) }))
-  ].sort((a, b) => priority(b) - priority(a) || b.time - a.time).slice(0, maxDigestItems);
+    ...events.map(item => ({ ...item, ...filingBrief(item), tone: newsTone(item.description) })),
+    ...articles.map(item => ({ ...item, useful: true, tone: newsTone(item.title) }))
+  ].sort((a, b) => Number(b.useful) - Number(a.useful) || priority(b) - priority(a) || b.time - a.time);
 }
 
-function digestText(day, { title, events, articles, selected }, sources, unresolved, moves) {
+function digestText(day, { title, events, articles, selected, outside }, sources, unresolved, moves) {
   const lines = selected.filter(item => item.exchange).map(item => {
     const issuer = item.title.replace(/\s+\(\d{6}\)$/, "") || item.key;
     return "[" + item.tone + "] " + issuer + " · " + item.type + " (" + item.exchange + ")"
       + " · " + digestMoveLabel(item.moveKeys || [], moves)
-      + "\n" + shortText(item.description) + "\n" + item.link;
+      + "\n" + shortText(item.useful || outside ? item.summary : item.description) + "\n" + item.link;
   });
   const headlineLines = selected.filter(item => item.publisher).map(item => "[" + item.tone + "] "
     + item.publisher + " · " + digestMoveLabel(item.moveKeys || [], moves)
     + "\n" + shortText(item.title) + "\n" + item.link);
   const footer = ["Sources: " + sources.join(", ") + "."];
   if (unresolved) footer.push(unresolved + " unmatched holding(s).");
+  const fullList = outside ? "Open the attached HTML for all matches and source links.\n" : "";
+  const noDetails = outside && !selected.length ? "The feeds supplied no headlines with enough detail for the highlights.\n" : "";
   return title + " · " + day + " IST\nShowing " + selected.length + " of " + (events.length + articles.length) + " matches ("
-    + events.length + " matching disclosure(s), " + articles.length + " media headline(s)).\nDay moves are versus the previous trading close.\n\n"
+    + events.length + " matching disclosure(s), " + articles.length + " media headline(s)).\n" + fullList + noDetails
+    + "Day moves are versus the previous trading close.\n\n"
     + (lines.length ? "Official exchange disclosures\n\n" + lines.join("\n\n") + "\n\n" : "")
     + (headlineLines.length ? "Media reports\n\n" + headlineLines.join("\n\n") + "\n\n" : "")
     + footer.join(" ");
@@ -129,17 +133,22 @@ export function buildDigests({ day, scheduledTime, holdings, sourceResults, cata
     ["holdings", "Groww holdings briefing", [...ownedEvents.values()], media.held],
     ["outside", "Other companies: results and major news", [...others.values()], media.outside]
   ]) {
-    if (events.length || articles.length) plans.push({
-      id: "groww-digest/" + day + "/" + kind,
-      title, events, articles, selected: selectDigestItems(events, articles)
-    });
+    if (!events.length && !articles.length) continue;
+    const outside = kind === "outside";
+    const items = rankDigestItems(events, articles);
+    const selected = (outside ? items.filter(item => item.useful) : items).slice(0, maxDigestItems);
+    plans.push({ id: "groww-digest/" + day + "/" + kind, title, events, articles, outside, items, selected });
   }
   const moveKeys = [...new Set(plans.flatMap(plan => plan.selected.flatMap(item => item.moveKeys || [])))];
   function render(moves = new Map()) {
     return plans.map(plan => ({
       id: plan.id,
       subject: plan.title + " - " + day,
-      text: digestText(day, plan, scope, unresolved, moves)
+      text: digestText(day, plan, scope, unresolved, moves),
+      ...(plan.outside ? { attachment: digestAttachment(day, plan.items, item => {
+        const keys = item.moveKeys || [];
+        return keys.some(key => moves.has(key)) ? digestMoveLabel(keys, moves) : "";
+      }) } : {})
     }));
   }
   return {
@@ -148,9 +157,9 @@ export function buildDigests({ day, scheduledTime, holdings, sourceResults, cata
   };
 }
 
-export async function deliverDigests(storage, send, state) {
+export async function deliverDigests(storage, send, state, messages) {
   const failures = [];
-  for (const message of state.messages) {
+  for (const message of messages) {
     if (state.sent.includes(message.id)) continue;
     try {
       await send(message);
@@ -165,32 +174,32 @@ export async function deliverDigests(storage, send, state) {
 
 export async function runDailyDigest({ storage, groww, day, scheduledTime, send }) {
   let state = await storage.get(dailyStateKey);
-  if (state?.day !== day) {
-    const [{ default: catalog }, { default: aliases }, portfolio, mediaFeeds, ...feedResults] = await Promise.all([
-      import("./instrument-identities.json", { with: { type: "json" } }),
-      import("./news-aliases.json", { with: { type: "json" } }),
-      groww.get("/v1/holdings/user", {}),
-      fetchPublisherNews(),
-      ...exchanges.map(async exchange => {
-        try {
-          return { exchange, ...await readDigestFeed(exchange) };
-        } catch {
-          return { exchange };
-        }
-      })
-    ]);
-    if (!Array.isArray(portfolio.holdings)) throw new Error("Groww response did not contain holdings");
-    const result = buildDigests({
-      day, scheduledTime, holdings: portfolio.holdings, sourceResults: feedResults, catalog, mediaFeeds, aliases
-    });
-    const moves = await digestMoves(groww, result.moveKeys, catalog, day);
-    const messages = result.render(moves);
-    console.log(JSON.stringify({ day, digestEmails: messages.length, sources: result.sources,
-      mediaSources: result.mediaSources, unresolved: result.unresolved,
-      digestQuotes: moves.size, digestQuoteRequests: result.moveKeys.length }));
-    state = { day, messages, sent: [] };
-    await storage.put(dailyStateKey, state);
-  }
-  await deliverDigests(storage, send, state);
+  if (state?.day !== day) state = { day, sent: [] };
+  if (state.expected?.every(id => state.sent.includes(id))) return;
+  const [{ default: catalog }, { default: aliases }, portfolio, mediaFeeds, ...feedResults] = await Promise.all([
+    import("./instrument-identities.json", { with: { type: "json" } }),
+    import("./news-aliases.json", { with: { type: "json" } }),
+    groww.get("/v1/holdings/user", {}),
+    fetchPublisherNews(),
+    ...exchanges.map(async exchange => {
+      try {
+        return { exchange, ...await readDigestFeed(exchange) };
+      } catch {
+        return { exchange };
+      }
+    })
+  ]);
+  if (!Array.isArray(portfolio.holdings)) throw new Error("Groww response did not contain holdings");
+  const result = buildDigests({
+    day, scheduledTime, holdings: portfolio.holdings, sourceResults: feedResults, catalog, mediaFeeds, aliases
+  });
+  const moves = await digestMoves(groww, result.moveKeys, catalog, day);
+  const messages = result.render(moves);
+  console.log(JSON.stringify({ day, digestEmails: messages.length, sources: result.sources,
+    mediaSources: result.mediaSources, unresolved: result.unresolved,
+    digestQuotes: moves.size, digestQuoteRequests: result.moveKeys.length }));
+  // Persist only delivery IDs. The full listing can exceed the storage value limit.
+  state = { day, sent: state.sent, expected: messages.map(message => message.id) };
+  await storage.put(dailyStateKey, state);
+  await deliverDigests(storage, send, state, messages);
 }
-

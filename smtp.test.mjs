@@ -25,10 +25,14 @@ test("delivers email over implicit TLS with multiline replies", async () => {
   }
   await sendSmtp(connect, {
     SMTP_HOST: "smtp.example.org", SMTP_USER: "sender@example.org", SMTP_PASSWORD: "mock"
-  }, { id: "groww-monitor/123", subject: "Test alert", text: "SANDUMA +3%" });
+  }, { id: "groww-monitor/123", subject: "Test alert", text: "SANDUMA +3%",
+    attachment: { name: "other-companies.html", contentType: "text/html", text: "<p>Full list</p>" } });
   assert.match(writes[1], /^AUTH PLAIN /);
   assert.equal(writes[3], "RCPT TO:<sender@example.org>\r\n");
   assert.match(writes[5], /Message-ID: <groww-monitor-123@example.org>/);
+  assert.match(writes[5], /Content-Type: multipart\/mixed; boundary=/);
+  assert.match(writes[5], /Content-Disposition: attachment; filename="other-companies.html"/);
+  assert.ok(writes[5].includes(Buffer.from("<p>Full list</p>").toString("base64")));
   assert.ok(writes[5].endsWith("\r\n.\r\n"));
   assert.ok(socketClosed);
 });
