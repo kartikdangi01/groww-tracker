@@ -1,3 +1,31 @@
+const probeExpires = 1798644597307;
+const probeCron = "*/2 * * * *";
+
+async function diagnoseGroww(env, storage, day) {
+  if (await storage.get("adhoc-groww-probe-" + day)) return;
+  await storage.put("adhoc-groww-probe-" + day, true);
+  const groww = new Groww(env, storage, day);
+  const cash = { exchange: "NSE", segment: "CASH" };
+  const batch = { segment: "CASH", exchange_symbols: "NSE_SANDUMA,NSE_RELIANCE" };
+  const checks = [
+    ["holdings", "/v1/holdings/user", {}, data => Array.isArray(data.holdings) ? data.holdings.length : null],
+    ["batchLtp", "/v1/live-data/ltp", batch, data => Object.keys(data).length],
+    ["batchOhlc", "/v1/live-data/ohlc", batch, data => Object.keys(data).length],
+    ["singleQuote", "/v1/live-data/quote", { ...cash, trading_symbol: "SANDUMA" },
+      data => ({ price: Number(data.last_price) || null, open: openingPrice(data.ohlc) || null })],
+    ["fiveMinuteCandles", "/v1/historical/candles", {
+      ...cash, groww_symbol: "NSE-SANDUMA", start_time: day + " 09:15:00",
+      end_time: day + " 15:30:00", candle_interval: "5minute"
+    }, data => ({ bars: Array.isArray(data.candles) ? data.candles.length : 0,
+      first: data.candles?.[0]?.[0] ?? null, last: data.candles?.at(-1)?.[0] ?? null })]
+  ];
+  const results = await Promise.all(checks.map(async ([name, path, query, summarize]) => {
+    try { return [name, { ok: true, data: summarize(await groww.get(path, query)) }]; }
+    catch (error) { return [name, { ok: false, detail: error.message }]; }
+  }));
+  console.log("Groww live probe: " + JSON.stringify({ day, ...Object.fromEntries(results) }));
+}
+
 import { Groww } from "./groww-client.mjs";
 import { dailyCron, isDigestTime, runDailyDigest } from "./daily-digest.mjs";
 import { benchmarkSymbols, marketContext, positionContext, returnFromOpen } from "./market-context.mjs";
@@ -370,6 +398,14 @@ export class Monitor {
     if (url.pathname !== "/tick") return new Response(null, { status: 404 });
     const timestamp = url.searchParams.get("scheduledTime");
     const scheduledTime = timestamp === null ? NaN : Number(timestamp);
+    if (url.searchParams.get("probe") === "1") {
+      const now = Date.now();
+      if (now >= probeExpires) return new Response(null, { status: 204 });
+      const task = this.queue.then(() => diagnoseGroww(this.env, this.storage, indiaTime(now).day));
+      this.queue = task.catch(() => {});
+      await task;
+      return new Response(null, { status: 204 });
+    }
     const digest = url.searchParams.get("digest") === "1";
     const now = Date.now();
     if (!Number.isFinite(scheduledTime) || scheduledTime > now + 60_000
@@ -401,6 +437,13 @@ export class Monitor {
 export default {
   async scheduled(controller, env) {
     const scheduledTime = controller.scheduledTime;
+    if (controller.cron === probeCron) {
+      if (Date.now() >= probeExpires) return;
+      const id = env.MONITOR.idFromName("portfolio");
+      const probe = await env.MONITOR.get(id).fetch("https://monitor.internal/tick?probe=1", { method: "GET" });
+      if (!probe.ok) throw new Error("Groww live probe failed");
+      return;
+    }
     const digest = controller.cron === dailyCron;
     if (digest ? !isDigestTime(scheduledTime) : !regularSession(scheduledTime)) return;
     const id = env.MONITOR.idFromName("portfolio");
