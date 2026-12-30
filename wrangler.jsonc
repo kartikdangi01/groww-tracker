@@ -6,7 +6,7 @@
   "workers_dev": false,
   "keep_vars": true,
   "preview_urls": false,
-  "triggers": { "crons": ["*/10 3-10 * * MON-FRI", "30 15 * * *", "*/2 * * * *"] },
+  "triggers": { "crons": ["*/10 3-10 * * MON-FRI", "30 15 * * *"] },
   "durable_objects": { "bindings": [{ "name": "MONITOR", "class_name": "Monitor" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Monitor"] }],
   "observability": { "enabled": true },
