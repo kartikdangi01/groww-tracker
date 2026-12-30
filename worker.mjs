@@ -73,17 +73,118 @@ async function snapshots(groww, keys) {
   return { prices, opens };
 }
 
-async function confirm(groww, key, now, day, threshold) {
+function instrument(key) {
   const separator = key.indexOf("_");
-  const quote = await groww.get("/v1/live-data/quote", {
-    exchange: key.slice(0, separator), segment: "CASH", trading_symbol: key.slice(separator + 1)
-  });
-  const time = Number(quote.last_trade_time);
-  if (!freshTrade(time, now, day)) return null;
+  return { exchange: key.slice(0, separator), segment: "CASH", trading_symbol: key.slice(separator + 1) };
+}
+
+export function growwTimestamp(value) {
+  if (value == null || value === "") return NaN;
+  const number = Number(value);
+  if (Number.isFinite(number)) return number < 100_000_000_000 ? number * 1_000 : number;
+  const text = String(value).trim();
+  return Date.parse(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)
+    ? text.replace(" ", "T") + "+05:30" : text);
+}
+
+async function singleQuote(groww, key, now, day) {
+  const quote = await groww.get("/v1/live-data/quote", instrument(key));
+  const time = growwTimestamp(quote.last_trade_time);
   const price = Number(quote.last_price);
   const open = openingPrice(quote.ohlc);
-  const change = movement(price, open, threshold);
-  return change === null ? null : { key, change, open, price, time };
+  return freshTrade(time, now, day) && open > 0 && price > 0 ? { key, open, price, time } : null;
+}
+
+async function candleQuote(groww, key, now, day) {
+  const { exchange, segment, trading_symbol } = instrument(key);
+  const { candles } = await groww.get("/v1/historical/candles", {
+    exchange, segment, groww_symbol: exchange + "-" + trading_symbol,
+    start_time: day + " 09:15:00", end_time: String(Math.floor(now / 1_000)), candle_interval: "5minute"
+  });
+  if (!Array.isArray(candles)) return null;
+  const bars = candles.flatMap(row => {
+    if (!Array.isArray(row)) return [];
+    const start = growwTimestamp(row[0]);
+    if (!Number.isFinite(start) || start + 300_000 > now) return [];
+    const session = indiaTime(start);
+    return session.day === day && session.minute >= marketOpen && session.minute < marketClose
+      ? [{ start, open: Number(row[1]), price: Number(row[4]) }] : [];
+  }).sort((a, b) => a.start - b.start);
+  const last = bars.at(-1);
+  const open = bars[0]?.open;
+  if (!last || !(open > 0 && last.price > 0) || !freshTrade(last.start + 300_000, now, day)) return null;
+  return { key, open, price: last.price, time: last.start + 300_000, fromCandle: true };
+}
+
+async function individualPrices(groww, primary, choices, now, day) {
+  let source = "single quote";
+  let fetchPrice = singleQuote;
+  const verified = new Map();
+  const budget = 40;
+  let requests = 0;
+  const attempted = new Set();
+  const probe = primary[0];
+  let sample;
+  let denied;
+  if (probe) {
+    requests++;
+    try {
+      sample = await singleQuote(groww, probe, now, day);
+      attempted.add(probe);
+    } catch (error) {
+      if (error.httpStatus === 403) denied = error;
+      else attempted.add(probe);
+    }
+    if (!sample) {
+      requests++;
+      try {
+        const candle = await candleQuote(groww, probe, now, day);
+        if (candle || denied) {
+          attempted.clear();
+          attempted.add(probe);
+          fetchPrice = candleQuote;
+          source = "5-minute candles";
+          sample = candle;
+        }
+      } catch (error) {
+        if (denied) throw new Error(denied.message + "; candle fallback failed: " + error.message);
+      }
+    }
+    if (sample) verified.set(probe, sample);
+  }
+
+  let errors = 0;
+  async function collect(keys) {
+    const remaining = [...new Set(keys)].filter(key => !attempted.has(key)).slice(0, budget - requests);
+    for (let index = 0; index < remaining.length; index += 4) {
+      await new Promise(resolve => setTimeout(resolve, 1_050));
+      const wave = remaining.slice(index, index + 4);
+      requests += wave.length;
+      for (const key of wave) attempted.add(key);
+      const results = await Promise.allSettled(wave.map(key => fetchPrice(groww, key, now, day)));
+      for (const result of results) {
+        if (result.status === "rejected") errors++;
+        else if (result.value) verified.set(result.value.key, result.value);
+      }
+    }
+  }
+
+  await collect(primary);
+  await collect(choices.filter(item => !item.keys.some(key => verified.has(key)))
+    .flatMap(item => item.keys.slice(1)));
+  const snapshot = () => ({
+    prices: Object.fromEntries([...verified].map(([key, quote]) => [key, quote.price])),
+    opens: Object.fromEntries([...verified].map(([key, quote]) => [key, { open: quote.open }]))
+  });
+  return {
+    ...snapshot(), verified, source,
+    get errors() { return errors; },
+    get requests() { return requests; },
+    async benchmarks(keys) {
+      await collect(keys);
+      return snapshot();
+    }
+  };
 }
 
 export function followUpDue(change, previousChange, step) {
@@ -126,20 +227,29 @@ async function run(env, storage, scheduledTime, now, send) {
   const holdings = portfolio.holdings.filter(holding => Number(holding.quantity) > 0);
   const choices = holdings.map(holding => ({ holding, keys: candidates(holding, overrides) }));
 
-  // Request primary symbols first to keep the common case within a single batch.
   const primary = [...new Set(choices.flatMap(item => item.keys.slice(0, 1)))];
-  const { prices, opens } = await snapshots(groww, primary);
-  const hasQuote = key => Number(prices[key]) > 0 && openingPrice(opens[key]) > 0;
-  const fallback = [...new Set(choices.filter(item => !hasQuote(item.keys[0]))
-    .flatMap(item => item.keys.slice(1)))];
-  let fallbackError = false;
+  let market;
   try {
-    const other = await snapshots(groww, fallback);
-    Object.assign(prices, other.prices);
-    Object.assign(opens, other.opens);
+    market = await snapshots(groww, primary);
   } catch (error) {
-    fallbackError = true;
-    console.warn(error.message);
+    if (error.httpStatus !== 403) throw error;
+    console.warn("Batch market data denied; trying individual Groww reads: " + error.message);
+    market = await individualPrices(groww, primary, choices, now, day);
+  }
+  const { prices, opens, verified } = market;
+  const hasQuote = key => Number(prices[key]) > 0 && openingPrice(opens[key]) > 0;
+  let fallbackError = false;
+  if (!verified) {
+    const fallback = [...new Set(choices.filter(item => !hasQuote(item.keys[0]))
+      .flatMap(item => item.keys.slice(1)))];
+    try {
+      const other = await snapshots(groww, fallback);
+      Object.assign(prices, other.prices);
+      Object.assign(opens, other.opens);
+    } catch (error) {
+      fallbackError = true;
+      console.warn(error.message);
+    }
   }
 
   const lastMoves = state.lastMoves || {};
@@ -180,12 +290,14 @@ async function run(env, storage, scheduledTime, now, send) {
   const selectedSignals = new Set();
   let confirmationErrors = 0;
   // At most five single-symbol quotes per second, under Groww's live data limit.
-  if (check.length) await new Promise(resolve => setTimeout(resolve, 1_050));
+  if (check.length && !verified) await new Promise(resolve => setTimeout(resolve, 1_050));
   for (let index = 0; index < check.length; index += 5) {
-    if (index) await new Promise(resolve => setTimeout(resolve, 1_050));
+    if (index && !verified) await new Promise(resolve => setTimeout(resolve, 1_050));
     const batch = await Promise.allSettled(check.slice(index, index + 5).map(async entry => {
-      const quote = await confirm(groww, entry.key, now, day, threshold);
-      return quote && { ...entry, ...quote, signal: entry.id + (quote.change > 0 ? ":up" : ":down") };
+      const quote = verified ? verified.get(entry.key) : await singleQuote(groww, entry.key, now, day);
+      if (!quote) return null;
+      const change = movement(quote.price, quote.open, threshold);
+      return change === null ? null : { ...entry, ...quote, change, signal: entry.id + (change > 0 ? ":up" : ":down") };
     }));
     for (const result of batch) {
       if (result.status === "rejected") confirmationErrors++;
@@ -203,7 +315,7 @@ async function run(env, storage, scheduledTime, now, send) {
     const reviews = alerts.map(quote => describe(quote, context));
     const [disclosureNotes, indexes] = await Promise.all([
       disclosureContext(alerts, JSON.parse(env.BSE_SCRIP_CODES || "{}")),
-      snapshots(groww, benchmarkSymbols(alerts)).catch(error => {
+      (verified ? market.benchmarks(benchmarkSymbols(alerts)) : snapshots(groww, benchmarkSymbols(alerts))).catch(error => {
         console.warn("Benchmark quotes unavailable: " + error.message);
         return { prices: {}, opens: {} };
       })
@@ -218,7 +330,8 @@ async function run(env, storage, scheduledTime, now, send) {
         : "";
       const time = new Date(quote.time + 330 * 60_000).toISOString().slice(11, 19);
       return quote.key + " " + sign + quote.change.toFixed(2) + "% (open INR "
-        + quote.open.toFixed(2) + ", last INR " + quote.price.toFixed(2) + " at " + time + " IST)"
+        + quote.open.toFixed(2) + (quote.fromCandle ? ", 5-minute close INR " : ", last INR ")
+        + quote.price.toFixed(2) + " at " + time + " IST)"
         + followUp + "\n" + reviews[index] + "\n" + marketContext(quote, indexChange) + "\n"
         + positionContext(quote, prior[quote.id]) + "\n" + disclosureNotes[index];
     });
@@ -236,7 +349,9 @@ async function run(env, storage, scheduledTime, now, send) {
   await storage.put(stateKey, state);
   await flush(send, storage, state);
   console.log(JSON.stringify({
-    day, holdings: holdings.length, quoted: covered, alerts: alerts.length, confirmationErrors, fallbackError
+    day, holdings: holdings.length, quoted: covered, alerts: alerts.length, candidates: check.length,
+    confirmationErrors, fallbackError, priceSource: market.source || "batch",
+    fallbackRequests: market.requests || 0, fallbackRequestErrors: market.errors || 0
   }));
   if (holdings.length && covered === 0) throw new Error("No held instruments had a usable quote");
 }

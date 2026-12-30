@@ -46,7 +46,21 @@ async function request(url, init, label) {
 }
 
 async function readJson(response, label) {
-  if (!response.ok) throw new Error(label + " HTTP " + response.status);
+  if (!response.ok) {
+    const format = response.headers.get("content-type") || "";
+    let reason = "";
+    if (response.status === 403) {
+      if (format.includes("application/json")) {
+        try {
+          const body = await response.json();
+          if (/^[A-Z0-9_-]{2,24}$/.test(body?.error?.code || "")) reason = " (" + body.error.code + ")";
+        } catch {}
+      } else if (format.includes("text/html")) reason = " (HTML denial)";
+    }
+    const error = new Error(label + " HTTP " + response.status + reason);
+    error.httpStatus = response.status;
+    throw error;
+  }
   try {
     return await response.json();
   } catch {

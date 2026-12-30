@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Monitor, followUpDue, freshTrade, movement, openingPrice, regularSession } from "./worker.mjs";
+import { Monitor, followUpDue, freshTrade, growwTimestamp, movement, openingPrice, regularSession } from "./worker.mjs";
 
 test("market hours and day-open movement", () => {
   assert.equal(regularSession(Date.parse("2026-12-29T03:40:00Z")), false);
@@ -102,4 +102,51 @@ test("an expired token stops the run after one read and no email", async t => {
   assert.equal(response.status, 502);
   assert.deepEqual(calls, [{ path: "/v1/holdings/user", method: "GET" }]);
   assert.equal(sent, false);
+});
+
+test("normalizes Groww timestamps before checking freshness", () => {
+  const trade = Date.parse("2026-12-30T12:29:00+05:30");
+  assert.equal(growwTimestamp(trade), trade);
+  assert.equal(growwTimestamp(trade / 1_000), trade);
+  assert.equal(growwTimestamp("2026-12-30T12:29:00"), trade);
+});
+
+test("after Groww denies batch and individual quotes the cron can alert from fresh candles", async t => {
+  const now = Date.parse("2026-12-30T12:30:20+05:30");
+  t.mock.method(Date, "now", () => now);
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const address = new URL(url);
+    calls.push({ path: address.pathname, method: init.method });
+    assert.equal(init.method, "GET");
+    if (address.hostname !== "api.groww.in") return new Response("<rss><channel /></rss>");
+    if (address.pathname === "/v1/holdings/user") {
+      return Response.json({ status: "SUCCESS", payload: { holdings: [
+        { quantity: 10, trading_symbol: "SANDUMA", isin: "INE149K01016" }
+      ] } });
+    }
+    if (address.pathname.startsWith("/v1/live-data/")) {
+      return Response.json({ error: { code: "GA005", message: "Do not log response messages" } }, { status: 403 });
+    }
+    assert.equal(address.pathname, "/v1/historical/candles");
+    assert.equal(address.searchParams.get("candle_interval"), "5minute");
+    const prices = address.searchParams.get("groww_symbol") === "NSE-SANDUMA" ? [100, 97] : [100, 100];
+    return Response.json({ status: "SUCCESS", payload: { candles: [
+      ["2026-12-30T09:15:00", prices[0], 100, 97, 100],
+      ["2026-12-30T12:25:00", 99, 100, 96, prices[1]],
+      ["2026-12-30T12:30:00", 99, 100, 50, 50]
+    ] } });
+  });
+  const values = new Map();
+  const storage = { get: async key => values.get(key), put: async (key, value) => values.set(key, value) };
+  const emails = [];
+  const monitor = new Monitor({ storage }, { GROWW_ACCESS_TOKEN: "mock", MOVE_PERCENT: "2.5" },
+    async message => emails.push(message));
+  const response = await monitor.fetch(new Request("https://monitor.internal/tick?scheduledTime=" + now));
+  assert.equal(response.status, 204);
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].text, /SANDUMA -3\.00%/);
+  assert.match(emails[0].text, /5-minute close INR 97\.00/);
+  assert.equal(calls.filter(call => call.path === "/v1/live-data/quote").length, 1);
+  assert.equal(calls.filter(call => call.path === "/v1/historical/candles").length, 3);
 });
